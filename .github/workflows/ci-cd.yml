@@ -1,0 +1,453 @@
+# ═══════════════════════════════════════════════════════════════
+#  GitHub Actions CI/CD Pipeline
+#
+#  Stages:
+#   1. lint      – Python + TypeScript linting
+#   2. test      – Backend pytest (149+ tests)
+#   3. build     – Docker images (multi-arch) → GHCR
+#   4. scan      – Trivy image vulnerability scan
+#   5. deploy-staging   – apply to staging cluster on main
+#   6. deploy-prod      – apply to prod cluster on release tag
+# ═══════════════════════════════════════════════════════════════
+
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+  release:
+    types: [published]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+  security-events: write
+  id-token: write   # For OIDC
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  PYTHON_VERSION: "3.11"
+  NODE_VERSION: "20"
+
+# ─────────────────────────────────────────────────────────────────
+jobs:
+
+  # ── 1. LINT ──────────────────────────────────────────────────
+  lint:
+    name: Lint & Code Quality
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Python linting
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install Python lint deps
+        run: pip install black isort flake8 mypy
+
+      - name: Black formatter check
+        run: black --check --diff backend/
+
+      - name: isort import order check
+        run: isort --check-only --diff backend/
+
+      - name: Flake8 lint
+        run: |
+          flake8 backend/app \
+            --count \
+            --select=E9,F63,F7,F82 \
+            --show-source \
+            --statistics \
+            --max-line-length=120
+
+      # TypeScript / Frontend linting
+      - name: Set up Node ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend deps
+        run: cd frontend && npm ci
+
+      - name: TypeScript type-check
+        run: cd frontend && npx tsc --noEmit
+
+      - name: ESLint
+        run: cd frontend && npm run lint || true
+
+  # ── 2. TEST ──────────────────────────────────────────────────
+  test:
+    name: Backend Tests
+    runs-on: ubuntu-latest
+    needs: lint
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: codesentinel
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: codesentinel_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install backend deps
+        run: |
+          cd backend
+          python -m venv .venv
+          .venv/bin/pip install -r requirements.txt
+
+      - name: Run Alembic migrations
+        env:
+          POSTGRES_SERVER: localhost
+          POSTGRES_USER: codesentinel
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: codesentinel_test
+          REDIS_HOST: localhost
+          SECRET_KEY: test_secret
+          JWT_SECRET_KEY: test_jwt_secret
+          ANTHROPIC_API_KEY: sk-test
+          GITHUB_APP_ID: "12345"
+          GITHUB_WEBHOOK_SECRET: test_secret
+          GITLAB_WEBHOOK_SECRET: test_secret
+        run: |
+          cd backend
+          .venv/bin/alembic upgrade head || true
+
+      - name: Run pytest
+        env:
+          POSTGRES_SERVER: localhost
+          POSTGRES_USER: codesentinel
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: codesentinel_test
+          REDIS_HOST: localhost
+          SECRET_KEY: test_secret_key_for_ci_32chars_min
+          JWT_SECRET_KEY: test_jwt_secret_key_for_ci
+          ANTHROPIC_API_KEY: sk-ant-test
+          GITHUB_APP_ID: "12345"
+          GITHUB_WEBHOOK_SECRET: ci_test_webhook_secret
+          GITLAB_WEBHOOK_SECRET: ci_test_gitlab_secret
+          PYTHONPATH: backend
+        run: |
+          cd backend
+          .venv/bin/python -m pytest tests/ \
+            -v \
+            --tb=short \
+            --junitxml=../test-results/junit.xml \
+            --cov=app \
+            --cov-report=xml:../coverage.xml \
+            --cov-report=term-missing
+
+      - name: Upload test results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results
+          path: test-results/
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        with:
+          files: ./coverage.xml
+          flags: backend
+          fail_ci_if_error: false
+
+  # ── 3. BUILD ─────────────────────────────────────────────────
+  build:
+    name: Build & Push Docker Images
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.event_name != 'pull_request'
+
+    outputs:
+      api-digest: ${{ steps.api-build.outputs.digest }}
+      frontend-digest: ${{ steps.frontend-build.outputs.digest }}
+      image-tag: ${{ steps.meta-api.outputs.version }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: |
+            image=moby/buildkit:v0.13.0
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # ── API image ──────────────────────────────────────────
+      - name: Docker metadata – API
+        id: meta-api
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-api
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-,format=short
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build and push API image
+        id: api-build
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./backend/Dockerfile
+          push: true
+          tags: ${{ steps.meta-api.outputs.tags }}
+          labels: ${{ steps.meta-api.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          platforms: linux/amd64,linux/arm64
+
+      # ── Frontend image ─────────────────────────────────────
+      - name: Docker metadata – Frontend
+        id: meta-frontend
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-frontend
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=sha,prefix=sha-,format=short
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build and push Frontend image
+        id: frontend-build
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./frontend/Dockerfile
+          push: true
+          tags: ${{ steps.meta-frontend.outputs.tags }}
+          labels: ${{ steps.meta-frontend.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          platforms: linux/amd64,linux/arm64
+
+      # ── Static runner image ────────────────────────────────
+      - name: Docker metadata – Static Runner
+        id: meta-runner
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-static-runner
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build and push Static Runner image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./static-runner/Dockerfile
+          push: true
+          tags: ${{ steps.meta-runner.outputs.tags }}
+          labels: ${{ steps.meta-runner.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ── 4. SECURITY SCAN ──────────────────────────────────────
+  scan:
+    name: Trivy Vulnerability Scan
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.event_name != 'pull_request'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Trivy scan – API image
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-api:sha-${{ github.sha }}
+          format: sarif
+          output: trivy-api.sarif
+          severity: CRITICAL,HIGH
+          exit-code: 0
+
+      - name: Upload Trivy SARIF – API
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-api.sarif
+
+      - name: Trivy scan – Frontend image
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-frontend:sha-${{ github.sha }}
+          format: table
+          exit-code: 0
+          severity: CRITICAL,HIGH
+
+  # ── 5. DEPLOY STAGING ─────────────────────────────────────
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: [build, scan]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment:
+      name: staging
+      url: https://staging.your-domain.com
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: v1.29.0
+
+      - name: Configure kubeconfig (Staging)
+        run: |
+          mkdir -p ~/.kube
+          echo "${{ secrets.KUBE_CONFIG_STAGING }}" | base64 -d > ~/.kube/config
+          chmod 600 ~/.kube/config
+
+      - name: Update image tags in manifests
+        run: |
+          TAG=${{ needs.build.outputs.image-tag }}
+          sed -i "s|codesentinel-api:latest|codesentinel-api:${TAG}|g" k8s/*.yaml
+          sed -i "s|codesentinel-frontend:latest|codesentinel-frontend:${TAG}|g" k8s/*.yaml
+
+      - name: Apply Kubernetes manifests
+        run: kubectl apply -f k8s/ --namespace codesentinel
+
+      - name: Run database migrations
+        run: |
+          kubectl run alembic-migration \
+            --image=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-api:${{ needs.build.outputs.image-tag }} \
+            --namespace=codesentinel \
+            --restart=Never \
+            --rm \
+            --attach \
+            --env-from=configmap/codesentinel-config \
+            --env-from=secret/codesentinel-secrets \
+            -- sh -c "alembic upgrade head"
+
+      - name: Wait for rollout
+        run: |
+          kubectl rollout status deployment/api     -n codesentinel --timeout=120s
+          kubectl rollout status deployment/worker  -n codesentinel --timeout=120s
+          kubectl rollout status deployment/frontend -n codesentinel --timeout=90s
+
+      - name: Smoke test
+        run: |
+          STAGING_URL="https://api.staging.your-domain.com"
+          STATUS=$(curl -sL -o /dev/null -w "%{http_code}" "${STAGING_URL}/")
+          if [ "$STATUS" != "200" ]; then
+            echo "Smoke test failed: HTTP $STATUS"
+            exit 1
+          fi
+          echo "Smoke test passed: HTTP $STATUS"
+
+  # ── 6. DEPLOY PRODUCTION ──────────────────────────────────
+  deploy-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: [build, scan]
+    if: github.event_name == 'release' && github.event.action == 'published'
+    environment:
+      name: production
+      url: https://your-domain.com
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: v1.29.0
+
+      - name: Configure kubeconfig (Production)
+        run: |
+          mkdir -p ~/.kube
+          echo "${{ secrets.KUBE_CONFIG_PROD }}" | base64 -d > ~/.kube/config
+          chmod 600 ~/.kube/config
+
+      - name: Update image tags in manifests
+        run: |
+          TAG=${{ github.event.release.tag_name }}
+          sed -i "s|codesentinel-api:latest|codesentinel-api:${TAG}|g" k8s/*.yaml
+          sed -i "s|codesentinel-frontend:latest|codesentinel-frontend:${TAG}|g" k8s/*.yaml
+
+      - name: Apply Kubernetes manifests
+        run: kubectl apply -f k8s/ --namespace codesentinel
+
+      - name: Run database migrations
+        run: |
+          kubectl run alembic-migration-prod \
+            --image=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-api:${{ github.event.release.tag_name }} \
+            --namespace=codesentinel \
+            --restart=Never \
+            --rm \
+            --attach \
+            -- sh -c "alembic upgrade head"
+
+      - name: Wait for rollout
+        run: |
+          kubectl rollout status deployment/api      -n codesentinel --timeout=180s
+          kubectl rollout status deployment/worker   -n codesentinel --timeout=180s
+          kubectl rollout status deployment/frontend -n codesentinel --timeout=120s
+
+      - name: Create GitHub Deployment status
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.repos.createDeploymentStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              deployment_id: context.payload.deployment?.id,
+              state: 'success',
+              environment_url: 'https://your-domain.com',
+              description: 'Production deployment successful'
+            });

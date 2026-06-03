@@ -1,0 +1,31 @@
+{
+  "name": "CodeSentinel",
+  "description": "Agentic Code Review Automation Platform — integrates with GitHub repositories to automatically review pull requests using AI agents.",
+  "url": "https://your-domain.com",
+  "hook_attributes": {
+    "url": "https://your-domain.com/webhooks/github",
+    "active": true
+  },
+  "redirect_url": "https://your-domain.com/setup/callback",
+  "callback_urls": [
+    "https://your-domain.com/setup/callback"
+  ],
+  "setup_url": "https://your-domain.com/setup",
+  "public": false,
+  "default_permissions": {
+    "checks": "write",
+    "contents": "read",
+    "issues": "write",
+    "metadata": "read",
+    "pull_requests": "write",
+    "statuses": "write"
+  },
+  "default_events": [
+    "pull_request",
+    "pull_request_review",
+    "pull_request_review_comment",
+    "check_run",
+    "check_suite",
+    "push"
+  ]
+}

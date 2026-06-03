@@ -1,0 +1,57 @@
+# ═══════════════════════════════════════════════════════════════
+#  Kubernetes – Namespace + ConfigMap + Secrets template
+# ═══════════════════════════════════════════════════════════════
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: codesentinel
+  labels:
+    app.kubernetes.io/name: codesentinel
+    app.kubernetes.io/managed-by: kubectl
+
+---
+# ConfigMap – non-sensitive configuration
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: codesentinel-config
+  namespace: codesentinel
+data:
+  APP_ENV: "production"
+  POSTGRES_SERVER: "postgres"
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: "codesentinel"
+  POSTGRES_USER: "codesentinel"
+  REDIS_HOST: "redis"
+  REDIS_PORT: "6379"
+  CELERY_BROKER_URL: "redis://redis:6379/0"
+  CELERY_RESULT_BACKEND: "redis://redis:6379/1"
+  CELERY_CONCURRENCY: "4"
+  API_WORKERS: "4"
+  DEFAULT_REVIEW_DEPTH: "standard"
+  MAX_PARALLEL_REVIEWS: "8"
+  DOCKER_SANDBOX_ENABLED: "true"
+  PROMETHEUS_ENABLED: "true"
+  LOG_LEVEL: "INFO"
+  LOG_FORMAT: "json"
+  ANTHROPIC_MODEL: "claude-sonnet-4-20250514"
+  CORS_ORIGINS: "https://your-domain.com"
+
+---
+# Secret – populate with base64-encoded real values before applying
+apiVersion: v1
+kind: Secret
+metadata:
+  name: codesentinel-secrets
+  namespace: codesentinel
+type: Opaque
+stringData:
+  POSTGRES_PASSWORD: "CHANGE_ME"
+  SECRET_KEY: "CHANGE_ME"
+  JWT_SECRET_KEY: "CHANGE_ME"
+  ANTHROPIC_API_KEY: "CHANGE_ME"
+  GITHUB_APP_ID: "CHANGE_ME"
+  GITHUB_WEBHOOK_SECRET: "CHANGE_ME"
+  GITLAB_PERSONAL_ACCESS_TOKEN: "CHANGE_ME"
+  GITLAB_WEBHOOK_SECRET: "CHANGE_ME"

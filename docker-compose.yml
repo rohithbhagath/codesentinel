@@ -1,0 +1,205 @@
+# ═══════════════════════════════════════════════════════════════
+#  CodeSentinel – Docker Compose (Development / Staging)
+#  Services: postgres · redis · api · worker · scheduler
+#            frontend · static-runner · prometheus · grafana
+# ═══════════════════════════════════════════════════════════════
+
+version: "3.9"
+
+x-backend-base: &backend-base
+  build:
+    context: .
+    dockerfile: backend/Dockerfile
+  env_file: .env
+  environment:
+    POSTGRES_SERVER: postgres
+    REDIS_HOST: redis
+    PYTHONPATH: /app
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  restart: unless-stopped
+  networks:
+    - internal
+
+# ───────────────────────────────────────────────────────────────
+services:
+
+  # ── Postgres ────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: cs_postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-codesentinel}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
+      POSTGRES_DB: ${POSTGRES_DB:-codesentinel}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-codesentinel} -d ${POSTGRES_DB:-codesentinel}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - internal
+    restart: unless-stopped
+
+  # ── Redis ────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: cs_redis
+    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy allkeys-lru
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    networks:
+      - internal
+    restart: unless-stopped
+
+  # ── API (FastAPI) ────────────────────────────────────────────
+  api:
+    <<: *backend-base
+    container_name: cs_api
+    command: >
+      uvicorn main:app
+        --host 0.0.0.0
+        --port 8000
+        --workers ${API_WORKERS:-2}
+        --loop uvloop
+        --access-log
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app               # Hot-reload in dev
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # ── Celery Worker ────────────────────────────────────────────
+  worker:
+    <<: *backend-base
+    container_name: cs_worker
+    command: >
+      celery -A app.tasks.celery_worker.celery_app worker
+        --loglevel=info
+        --concurrency=${CELERY_CONCURRENCY:-4}
+        --queues=reviews,default
+    volumes:
+      - ./backend:/app
+      - /var/run/docker.sock:/var/run/docker.sock   # Docker-in-Docker for sandbox
+    healthcheck:
+      test: ["CMD", "celery", "-A", "app.tasks.celery_worker.celery_app", "inspect", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+  # ── Celery Beat (Scheduler) ───────────────────────────────────
+  scheduler:
+    <<: *backend-base
+    container_name: cs_scheduler
+    command: >
+      celery -A app.tasks.celery_worker.celery_app beat
+        --loglevel=info
+        --schedule=/tmp/celerybeat-schedule
+    volumes:
+      - ./backend:/app
+      - scheduler_data:/tmp
+
+  # ── Static Analysis Runner (sandboxed) ───────────────────────
+  static-runner:
+    build:
+      context: .
+      dockerfile: static-runner/Dockerfile
+    container_name: cs_static_runner
+    # No network access at runtime for security
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m
+    volumes:
+      - code_sandbox:/code:rw
+    restart: "no"
+
+  # ── Frontend (Nginx) ─────────────────────────────────────────
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    container_name: cs_frontend
+    ports:
+      - "3000:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - internal
+    restart: unless-stopped
+
+  # ── Prometheus ───────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.51.0
+    container_name: cs_prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=15d"
+      - "--web.enable-lifecycle"
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    networks:
+      - internal
+    restart: unless-stopped
+
+  # ── Grafana ──────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:10.4.2
+    container_name: cs_grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_INSTALL_PLUGINS: grafana-clock-panel
+    ports:
+      - "3001:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+    networks:
+      - internal
+    restart: unless-stopped
+
+# ───────────────────────────────────────────────────────────────
+networks:
+  internal:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  prometheus_data:
+  grafana_data:
+  scheduler_data:
+  code_sandbox:

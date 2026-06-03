@@ -1,0 +1,12 @@
+apiVersion: 1
+
+providers:
+  - name: CodeSentinel Dashboards
+    orgId: 1
+    folder: CodeSentinel
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      path: /var/lib/grafana/dashboards
